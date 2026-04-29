@@ -1,0 +1,12 @@
+.git
+.DS_Store
+.maif-runs
+site/node_modules
+site/dist
+site/.astro
+__pycache__
+*.pyc
+.pytest_cache
+.venv
+venv
+env

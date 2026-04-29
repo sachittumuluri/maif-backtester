@@ -8,7 +8,16 @@ from backtester.synthetic import (
 from backtester.scorecard import generate_scorecard, generate_options_scorecard
 from backtester.optimize import optimize, plot_heatmap
 from backtester.distributions import generate_distribution_plots
-from backtester.gan_bridge import make_gan_source
+try:
+    from backtester.gan_bridge import make_gan_source
+except ModuleNotFoundError as exc:
+    if exc.name != "torch":
+        raise
+
+    def make_gan_source(*args, **kwargs):
+        raise ModuleNotFoundError(
+            "GAN scenarios require torch. Install torch to use make_gan_source()."
+        ) from exc
 
 __all__ = [
     "Backtester", "EventDrivenBacktester",

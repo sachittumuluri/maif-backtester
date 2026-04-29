@@ -1,0 +1,27 @@
+---
+import Base from "../../layouts/Base.astro";
+import Eyebrow from "../../components/Eyebrow.astro";
+import TerminalWorkspace from "../../components/terminal/TerminalWorkspace";
+---
+
+<Base
+  title="Terminal"
+  description="Run MAIF backtests directly in the browser with a queued Python runner, logs, interactive results, and shareable scorecards."
+  wide
+>
+  <section class="border-b border-hair">
+    <div class="max-w-wide mx-auto px-6 md:px-10 py-10 md:py-14">
+      <div class="max-w-prose">
+        <Eyebrow label="MAIF Terminal" index="Sachit workspace" />
+        <p class="mt-5 text-[1rem] leading-[1.65] text-ink">
+          Write a strategy, queue the standardized runner, watch logs, and publish a reproducible
+          scorecard link without leaving the site.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="max-w-wide mx-auto px-6 md:px-10 py-8 md:py-10">
+    <TerminalWorkspace client:load />
+  </section>
+</Base>

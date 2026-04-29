@@ -1,0 +1,6 @@
+---
+export const prerender = false;
+
+const id = Astro.params.id || "";
+return Astro.redirect(`/sachittumuluri/terminal/runs/${id}`, 308);
+---

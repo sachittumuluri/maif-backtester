@@ -105,7 +105,7 @@ a.primary:hover {
   line-height: 1.15;
   margin-top: 3rem;
   margin-bottom: 0.8rem;
-  letter-spacing: -0.01em;
+  letter-spacing: 0;
 }
 .prose-maif h3 {
   font-family: "Cormorant Garamond", serif;

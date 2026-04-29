@@ -124,7 +124,7 @@ export default function EquityRace() {
                 aria-hidden="true"
               />
               <span className="font-body text-ink">{s.name}</span>
-              <span className="text-muted font-mono tracking-tight">{s.asset}</span>
+              <span className="text-muted font-mono">{s.asset}</span>
               <span
                 className={`font-mono tabular-nums ml-1 ${
                   hasFinished ? "" : "opacity-80"

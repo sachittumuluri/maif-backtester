@@ -2,7 +2,7 @@
 
 A plug-and-play backtesting framework for the Minutemen Alternative Investment Fund. Write a strategy, get a standardized scorecard — same metrics, same pipeline, comparable results.
 
-**Site:** [maif.robbiew.dev](https://maif.robbiew.dev) &nbsp;·&nbsp; **Try it in Colab:** [quickstart notebook ↗](https://colab.research.google.com/github/robbiebusinessacc/maif-backtester/blob/main/notebooks/quickstart.ipynb)
+**Site:** [maif.sachittumuluri.github.dev](https://maif.sachittumuluri.github.dev) &nbsp;·&nbsp; **Try it in Colab:** [quickstart notebook ↗](https://colab.research.google.com/github/sachittumuluri/maif-backtester/blob/main/notebooks/quickstart.ipynb)
 
 ## Quickstart (30 seconds)
 
