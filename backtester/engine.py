@@ -2,6 +2,13 @@
 
 from backtester.bar_engine import Backtester, BarBacktester
 from backtester.models import BacktestConfig, BacktestResult
-from backtester.portfolio import Portfolio
+from backtester.portfolio import MultiAssetPortfolio, Portfolio
 
-__all__ = ["Backtester", "BarBacktester", "BacktestConfig", "BacktestResult", "Portfolio"]
+__all__ = [
+    "Backtester",
+    "BarBacktester",
+    "BacktestConfig",
+    "BacktestResult",
+    "Portfolio",
+    "MultiAssetPortfolio",
+]

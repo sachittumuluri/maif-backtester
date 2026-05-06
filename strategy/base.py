@@ -2,9 +2,9 @@
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import pandas as pd
 
@@ -32,6 +32,7 @@ class Trade:
     holding_bars: int
     entry_reason: str = ""
     exit_reason: str = ""
+    symbol: str = ""
 
 
 @dataclass
@@ -44,6 +45,7 @@ class Order:
     sl: Optional[float] = None     # stop-loss price for the resulting trade
     tp: Optional[float] = None     # take-profit price for the resulting trade
     tag: str = ""
+    symbol: Optional[str] = None
 
 
 @dataclass
@@ -58,6 +60,7 @@ class Fill:
     slippage_per_share: float
     slippage_total: float
     reason: str = ""
+    symbol: str = ""
 
 
 @dataclass
@@ -68,6 +71,10 @@ class StrategyState:
     cash: float
     equity: float
     avg_price: float
+    positions: Dict[str, int] = field(default_factory=dict)
+    avg_prices: Dict[str, float] = field(default_factory=dict)
+    bars_held_by_symbol: Dict[str, int] = field(default_factory=dict)
+    current_symbol: str = ""
 
 
 class Strategy(ABC):
@@ -106,6 +113,15 @@ class Strategy(ABC):
         """
         return bars.copy()
 
+    def prepare_multi_asset(self, bars: Dict[str, pd.DataFrame]) -> Dict[str, pd.DataFrame]:
+        """
+        Multi-asset target mode: add indicators/columns for each symbol.
+
+        Override this when indicators require cross-asset inputs. The default
+        applies prepare() independently to each symbol frame.
+        """
+        return {symbol: self.prepare(frame) for symbol, frame in bars.items()}
+
     def target_position(self, row: pd.Series, state: StrategyState) -> int:
         """
         Target position mode: return desired position size.
@@ -115,11 +131,28 @@ class Strategy(ABC):
         """
         raise NotImplementedError
 
+    def target_positions(
+        self,
+        rows: Dict[str, pd.Series],
+        state: StrategyState,
+    ) -> Dict[str, int]:
+        """
+        Multi-asset target mode: return desired position by symbol.
+
+        Positive = long, negative = short, 0 = flat. Only symbols included in
+        the returned dict are adjusted; omitted symbols keep their current
+        position.
+        """
+        raise NotImplementedError
+
     @property
     def mode(self) -> str:
         """Auto-detect which mode this strategy uses."""
         has_signals = type(self).generate_signals is not Strategy.generate_signals
         has_target = type(self).target_position is not Strategy.target_position
+        has_targets = type(self).target_positions is not Strategy.target_positions
+        if has_targets:
+            return "target_positions"
         if has_target:
             return "target_position"
         if has_signals:

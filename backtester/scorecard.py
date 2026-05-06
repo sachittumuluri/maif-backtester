@@ -10,6 +10,7 @@ Page 4: Strategy Scorecard (grades from all tests combined)
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import List, Optional, Dict, Any
 
@@ -116,6 +117,47 @@ def _grade(val, thresholds, explanations):
 # Public API
 # ─────────────────────────────────────────────────────────────
 
+def _primary_symbol(frames: Mapping[str, pd.DataFrame]) -> str:
+    return "SPY" if "SPY" in frames else next(iter(frames))
+
+
+def _split_scorecard_data(df):
+    if isinstance(df, Mapping):
+        first = {}
+        second = {}
+        for symbol, frame in df.items():
+            mid = len(frame) // 2
+            first[str(symbol)] = frame.iloc[:mid]
+            second[str(symbol)] = frame.iloc[mid:]
+        return first, second
+
+    mid = len(df) // 2
+    return df.iloc[:mid], df.iloc[mid:]
+
+
+def _synthetic_scorecard_data(df, maker, n_bars: int):
+    if not isinstance(df, Mapping):
+        return maker(n_bars)
+
+    return {str(symbol): maker(n_bars) for symbol in df}
+
+
+def _scorecard_data_label(df, symbol: str = "") -> str:
+    if isinstance(df, Mapping):
+        frames = {str(s): f for s, f in df.items()}
+        start = min(frame.index[0] for frame in frames.values()).strftime("%Y-%m-%d")
+        end = max(frame.index[-1] for frame in frames.values()).strftime("%Y-%m-%d")
+        symbols = ", ".join(frames.keys())
+        return f"{symbols}  ·  {start} to {end}"
+
+    if not symbol:
+        symbol = df.attrs.get("symbol", "")
+    date_start = df.index[0].strftime("%Y-%m-%d")
+    date_end = df.index[-1].strftime("%Y-%m-%d")
+    data_label = f"{symbol} " if symbol else ""
+    return data_label + f"{date_start} to {date_end}"
+
+
 def _run_monte_carlo(strategy, df, cfg):
     """Auto-run GBM, GAN, and noise injection stress tests."""
     import copy
@@ -126,6 +168,84 @@ def _run_monte_carlo(strategy, df, cfg):
 
     n_scenarios = 50
     bt = Backtester(config=cfg)
+    is_multi_asset = isinstance(df, Mapping)
+
+    if is_multi_asset:
+        frames = {str(symbol): frame for symbol, frame in df.items()}
+        primary = _primary_symbol(frames)
+        scenario_bars = min(min(len(frame) for frame in frames.values()), cfg.bars_per_year)
+        start_prices = {
+            symbol: float(frame["Close"].iloc[0])
+            for symbol, frame in frames.items()
+        }
+
+        def make_gbm_scenario(seed):
+            return {
+                symbol: GBMSource(
+                    n_bars=scenario_bars,
+                    start_price=start_prices[symbol],
+                ).generate(seed=seed + j * 10_000)
+                for j, symbol in enumerate(frames)
+            }
+
+        gbm_results = []
+        for i in range(n_scenarios):
+            r = bt.run(copy.deepcopy(strategy), make_gbm_scenario(i))
+            gbm_results.append(r)
+
+        gbm_returns = [r.total_return_pct for r in gbm_results]
+        gbm_sharpes = [r.sharpe_ratio for r in gbm_results]
+        gbm_drawdowns = [r.max_drawdown_pct for r in gbm_results]
+
+        gan_results = {}
+        try:
+            from backtester.gan_bridge import make_gan_source
+            for regime in ["bullish", "bearish", "crash"]:
+                regime_rets = []
+                for i in range(n_scenarios):
+                    scenario = {}
+                    for j, symbol in enumerate(frames):
+                        source = make_gan_source(
+                            regime,
+                            n_bars=scenario_bars,
+                            start_price=start_prices[symbol],
+                        )
+                        scenario[symbol] = source.generate(seed=i + j * 10_000)
+                    r = bt.run(copy.deepcopy(strategy), scenario)
+                    regime_rets.append(r.total_return_pct)
+                gan_results[regime] = regime_rets
+        except Exception:
+            gan_results = None
+
+        noise_levels = [0.001, 0.003, 0.005, 0.010, 0.020]
+        noise_results = {}
+        for noise_std in noise_levels:
+            sources = {
+                symbol: NoiseInjectionSource(base_df=frame, price_noise_std=noise_std)
+                for symbol, frame in frames.items()
+            }
+            noise_rets = []
+            for i in range(min(n_scenarios, 30)):
+                scenario = {
+                    symbol: source.generate(seed=i + j * 10_000)
+                    for j, (symbol, source) in enumerate(sources.items())
+                }
+                r = bt.run(copy.deepcopy(strategy), scenario)
+                noise_rets.append(r.total_return_pct)
+            noise_results[noise_std] = noise_rets
+
+        return {
+            "gbm_returns": gbm_returns,
+            "gbm_sharpes": gbm_sharpes,
+            "gbm_drawdowns": gbm_drawdowns,
+            "gbm_sharpe_mean": float(np.mean(gbm_sharpes)),
+            "gan_results": gan_results,
+            "noise_results": noise_results,
+            "noise_levels": noise_levels,
+            "n_scenarios": n_scenarios,
+            "symbols": list(frames),
+            "primary_symbol": primary,
+        }
 
     # ── GBM (pure noise — strategy should NOT profit) ──
     # Use bars_per_year so intraday backtests get appropriately-sized scenarios
@@ -183,7 +303,7 @@ def _run_monte_carlo(strategy, df, cfg):
 
 def generate_scorecard(
     strategy: Strategy,
-    df: pd.DataFrame,
+    df: pd.DataFrame | Mapping[str, pd.DataFrame],
     config: Optional[BacktestConfig] = None,
     output_path: str = "scorecard.png",
     symbol: str = "",
@@ -196,23 +316,18 @@ def generate_scorecard(
     bt = Backtester(config=cfg)
 
     main = bt.run(strategy, df)
-    mid = len(df) // 2
-    r_in = bt.run(strategy, df.iloc[:mid])
-    r_out = bt.run(strategy, df.iloc[mid:])
-    r_osc = bt.run(strategy, make_oscillating(500))
-    r_trend = bt.run(strategy, make_trending(500))
-    r_random = bt.run(strategy, make_random_walk(500))
+    df_in, df_out = _split_scorecard_data(df)
+    r_in = bt.run(strategy, df_in)
+    r_out = bt.run(strategy, df_out)
+    r_osc = bt.run(strategy, _synthetic_scorecard_data(df, make_oscillating, 500))
+    r_trend = bt.run(strategy, _synthetic_scorecard_data(df, make_trending, 500))
+    r_random = bt.run(strategy, _synthetic_scorecard_data(df, make_random_walk, 500))
 
     # Auto-run Monte Carlo if not provided
     if monte_carlo_results is None:
         monte_carlo_results = _run_monte_carlo(strategy, df, cfg)
 
-    if not symbol:
-        symbol = df.attrs.get("symbol", "")
-    date_start = df.index[0].strftime("%Y-%m-%d")
-    date_end = df.index[-1].strftime("%Y-%m-%d")
-    data_label = f"{symbol} " if symbol else ""
-    data_label += f"{date_start} to {date_end}"
+    data_label = _scorecard_data_label(df, symbol)
 
     grades_perf = _grade_performance(main)
     grades_risk = _grade_risk(main)

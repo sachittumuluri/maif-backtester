@@ -1,4 +1,10 @@
-from backtester.engine import Backtester, BacktestResult, BacktestConfig, Portfolio
+from backtester.engine import (
+    Backtester,
+    BacktestResult,
+    BacktestConfig,
+    MultiAssetPortfolio,
+    Portfolio,
+)
 from backtester.event_engine import EventDrivenBacktester
 from backtester.synthetic import (
     make_oscillating, make_trending, make_random_walk, run_validation_suite,
@@ -21,7 +27,7 @@ except ModuleNotFoundError as exc:
 
 __all__ = [
     "Backtester", "EventDrivenBacktester",
-    "BacktestResult", "BacktestConfig", "Portfolio",
+    "BacktestResult", "BacktestConfig", "Portfolio", "MultiAssetPortfolio",
     "make_oscillating", "make_trending", "make_random_walk", "run_validation_suite",
     "run_scenario_suite", "GBMSource", "BlockBootstrapSource",
     "RegimeSwitchingSource", "NoiseInjectionSource", "GANSource",

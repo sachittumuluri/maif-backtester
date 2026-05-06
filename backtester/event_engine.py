@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import copy
 from collections import deque
-from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -17,8 +18,8 @@ from backtester.execution import BarExecutionModel
 from backtester.feeds import DataFrameFeed, normalize_ohlcv
 from backtester.metrics import compute_metrics
 from backtester.models import BacktestConfig, BacktestResult, SimulationBatchResult
-from backtester.portfolio import Portfolio
-from backtester.tracking import TradeTracker
+from backtester.portfolio import MultiAssetPortfolio, Portfolio
+from backtester.tracking import MultiAssetTradeTracker, TradeTracker
 
 
 class EventDrivenBacktester:
@@ -43,9 +44,12 @@ class EventDrivenBacktester:
     def run(
         self,
         strategy: Strategy,
-        data: pd.DataFrame,
+        data: pd.DataFrame | Mapping[str, pd.DataFrame],
         symbol: Optional[str] = None,
     ) -> BacktestResult:
+        if isinstance(data, Mapping):
+            return self._run_multi_asset(strategy, data, benchmark_symbol=symbol)
+
         base_df = normalize_ohlcv(data, keep_extra=True)
         symbol = symbol or base_df.attrs.get("symbol", "ASSET")
 
@@ -86,6 +90,10 @@ class EventDrivenBacktester:
                 cash=portfolio.cash,
                 equity=portfolio.equity(market_event.close),
                 avg_price=portfolio.avg_price,
+                positions={symbol: portfolio.position},
+                avg_prices={symbol: portfolio.avg_price},
+                bars_held_by_symbol={symbol: tracker.bars_held},
+                current_symbol=symbol,
             )
 
             orders_now, signal_value = self._strategy_to_orders(
@@ -156,6 +164,161 @@ class EventDrivenBacktester:
             ),
         )
 
+    def _run_multi_asset(
+        self,
+        strategy: Strategy,
+        data: Mapping[str, pd.DataFrame],
+        benchmark_symbol: Optional[str] = None,
+    ) -> BacktestResult:
+        frames = self._prepare_multi_asset_frames(strategy, data)
+        symbols = list(frames.keys())
+        timestamps = self._combined_timestamps(frames)
+
+        execution = BarExecutionModel(self.config)
+        portfolio = MultiAssetPortfolio(self.config.initial_capital)
+        tracker = MultiAssetTradeTracker()
+
+        latest_prices: Dict[str, float] = {}
+        fills = []
+        equity: List[float] = []
+        equity_index: List[pd.Timestamp] = []
+        in_position: List[bool] = []
+        signal_values: List[Any] = []
+        total_notional = 0.0
+
+        for timestamp in timestamps:
+            rows: Dict[str, pd.Series] = {}
+
+            for symbol_name, frame in frames.items():
+                if timestamp not in frame.index:
+                    continue
+
+                row = frame.loc[timestamp]
+                rows[symbol_name] = row
+                market_event = MarketEvent(
+                    timestamp=timestamp,
+                    symbol=symbol_name,
+                    open=row["Open"],
+                    high=row["High"],
+                    low=row["Low"],
+                    close=row["Close"],
+                    volume=row["Volume"],
+                    row=row,
+                )
+
+                fills_now = execution.process_bar(market_event, portfolio)
+                for fill in fills_now:
+                    prev_position = portfolio.get_position(fill.symbol)
+                    portfolio.apply_fill(fill)
+                    tracker.on_fill(
+                        prev_position,
+                        portfolio.get_position(fill.symbol),
+                        portfolio.get_avg_price(fill.symbol),
+                        fill,
+                    )
+                    fills.append(fill)
+                    total_notional += fill.notional
+
+                latest_prices[symbol_name] = float(row["Close"])
+
+            if not rows:
+                continue
+
+            positions = {s: portfolio.get_position(s) for s in symbols}
+            tracker.on_bar(positions)
+            equity_value = portfolio.equity(latest_prices)
+            in_position.append(portfolio.has_position())
+            equity.append(equity_value)
+            equity_index.append(timestamp)
+
+            state = StrategyState(
+                current_position=0,
+                bars_held=tracker.bars_held,
+                cash=portfolio.cash,
+                equity=equity_value,
+                avg_price=0.0,
+                positions=positions,
+                avg_prices={s: portfolio.get_avg_price(s) for s in symbols},
+                bars_held_by_symbol=dict(tracker.bars_held_by_symbol),
+                current_symbol="",
+            )
+
+            orders_now, signal_value = self._multi_strategy_to_orders(
+                strategy=strategy,
+                frames=frames,
+                timestamp=timestamp,
+                rows=rows,
+                state=state,
+            )
+            signal_values.append(signal_value)
+
+            for order in orders_now:
+                if order.symbol not in frames:
+                    raise ValueError(f"Order references unknown symbol '{order.symbol}'")
+                next_ts = self._next_timestamp_for_symbol(frames[order.symbol], timestamp)
+                if next_ts is None:
+                    continue
+                execution.submit_orders([order], active_from=next_ts, created_at=timestamp)
+
+        if self.config.liquidate_on_finish:
+            final_ts = timestamps[-1]
+            fill_helper = BarExecutionModel(self.config)
+            for symbol_name, position in list(portfolio.position_snapshot().items()):
+                if position == 0:
+                    continue
+                side = "SELL" if position > 0 else "BUY"
+                price = latest_prices.get(symbol_name, float(frames[symbol_name]["Close"].iloc[-1]))
+                liquidation = fill_helper._make_fill(
+                    timestamp=final_ts,
+                    symbol=symbol_name,
+                    side=side,
+                    quantity=abs(position),
+                    base_price=price,
+                    reason="final_liquidation",
+                    order_type="MARKET",
+                )
+                prev_position = portfolio.get_position(symbol_name)
+                portfolio.apply_fill(liquidation)
+                tracker.on_fill(
+                    prev_position,
+                    portfolio.get_position(symbol_name),
+                    portfolio.get_avg_price(symbol_name),
+                    liquidation,
+                )
+                fills.append(liquidation)
+                total_notional += liquidation.notional
+            if equity:
+                equity[-1] = portfolio.equity(latest_prices)
+
+        equity_curve = pd.Series(equity, index=pd.DatetimeIndex(equity_index), name="Equity")
+        benchmark = self._benchmark_curve(frames, equity_curve.index, benchmark_symbol)
+        signal_series = pd.Series(signal_values, index=equity_curve.index, name="Targets")
+
+        return BacktestResult(
+            strategy_name=strategy.name,
+            trades=tracker.trades,
+            fills=fills,
+            equity_curve=equity_curve,
+            signals=signal_series,
+            benchmark_curve=benchmark,
+            engine_mode="event",
+            order_log=execution.order_log,
+            metadata={
+                "symbols": symbols,
+                "benchmark_symbol": benchmark.attrs.get("symbol", ""),
+                "multi_asset": True,
+            },
+            **compute_metrics(
+                equity_curve,
+                benchmark,
+                tracker.trades,
+                fills,
+                in_position,
+                total_notional,
+                self.config.bars_per_year,
+            ),
+        )
+
     def run_scenarios(
         self,
         strategy: Strategy,
@@ -203,9 +366,84 @@ class EventDrivenBacktester:
     def _prepare_strategy_frame(self, strategy: Strategy, base_df: pd.DataFrame) -> pd.DataFrame:
         prepared = base_df.copy()
         prepare_is_overridden = type(strategy).prepare is not Strategy.prepare
-        if strategy.mode == "target_position" or prepare_is_overridden:
+        mode = self._strategy_mode(strategy)
+        if mode in {"target_position", "target_positions"} or prepare_is_overridden:
             prepared = strategy.prepare(base_df.copy())
         return normalize_ohlcv(prepared, keep_extra=True)
+
+    def _prepare_multi_asset_frames(
+        self,
+        strategy: Strategy,
+        data: Mapping[str, pd.DataFrame],
+    ) -> Dict[str, pd.DataFrame]:
+        if not data:
+            raise ValueError("multi-asset data must contain at least one symbol")
+
+        base = {
+            str(symbol): normalize_ohlcv(frame, keep_extra=True)
+            for symbol, frame in data.items()
+        }
+
+        prepare_multi_is_overridden = (
+            type(strategy).prepare_multi_asset is not Strategy.prepare_multi_asset
+        )
+        prepare_is_overridden = type(strategy).prepare is not Strategy.prepare
+
+        if prepare_multi_is_overridden:
+            prepared = strategy.prepare_multi_asset({s: f.copy() for s, f in base.items()})
+        elif prepare_is_overridden or self._strategy_mode(strategy) == "target_positions":
+            prepared = {s: strategy.prepare(f.copy()) for s, f in base.items()}
+        else:
+            prepared = base
+
+        missing = set(base) - set(prepared)
+        if missing:
+            raise ValueError(f"prepare_multi_asset omitted symbols: {sorted(missing)}")
+
+        return {
+            str(symbol): normalize_ohlcv(frame, keep_extra=True)
+            for symbol, frame in prepared.items()
+        }
+
+    @staticmethod
+    def _combined_timestamps(frames: Mapping[str, pd.DataFrame]) -> pd.DatetimeIndex:
+        timestamps = sorted(set().union(*(frame.index for frame in frames.values())))
+        if not timestamps:
+            raise ValueError("multi-asset data contains no bars")
+        return pd.DatetimeIndex(timestamps)
+
+    @staticmethod
+    def _next_timestamp_for_symbol(frame: pd.DataFrame, timestamp: pd.Timestamp) -> Optional[pd.Timestamp]:
+        i = frame.index.searchsorted(pd.Timestamp(timestamp), side="right")
+        if i < len(frame.index):
+            return pd.Timestamp(frame.index[i])
+        return None
+
+    def _benchmark_curve(
+        self,
+        frames: Mapping[str, pd.DataFrame],
+        index: pd.Index,
+        benchmark_symbol: Optional[str],
+    ) -> pd.Series:
+        if benchmark_symbol in frames:
+            selected = str(benchmark_symbol)
+        elif "SPY" in frames:
+            selected = "SPY"
+        else:
+            selected = next(iter(frames))
+
+        close = frames[selected]["Close"].reindex(index).ffill().bfill()
+        benchmark = self.config.initial_capital * (close / close.iloc[0])
+        benchmark = benchmark.rename("Benchmark")
+        benchmark.attrs["symbol"] = selected
+        return benchmark
+
+    @staticmethod
+    def _strategy_mode(strategy: Strategy) -> Optional[str]:
+        try:
+            return strategy.mode
+        except NotImplementedError:
+            return None
 
     def _market_events_from_feed(self, feed: DataFrameFeed) -> Sequence[MarketEvent]:
         return [
@@ -221,6 +459,96 @@ class EventDrivenBacktester:
             )
             for bar in feed
         ]
+
+    def _multi_strategy_to_orders(
+        self,
+        strategy: Strategy,
+        frames: Mapping[str, pd.DataFrame],
+        timestamp: pd.Timestamp,
+        rows: Dict[str, pd.Series],
+        state: StrategyState,
+    ) -> Tuple[List[OrderEvent], Any]:
+        histories = {
+            symbol: frame.loc[:timestamp].copy()
+            for symbol, frame in frames.items()
+        }
+
+        for hook_name in ("on_market_snapshot", "on_multi_asset_bar", "on_portfolio_bar"):
+            if hasattr(strategy, hook_name):
+                decision = getattr(strategy, hook_name)(timestamp, rows, histories, state)
+                return self._multi_decision_to_orders(decision, timestamp, state)
+
+        if self._strategy_mode(strategy) != "target_positions":
+            raise ValueError(
+                "Multi-asset data requires target_positions() or a multi-asset "
+                "event hook that returns OrderEvent objects."
+            )
+
+        targets = strategy.target_positions(rows, state)
+        unknown = set(map(str, targets)) - set(frames)
+        if unknown:
+            raise ValueError(f"Target references unknown symbols: {sorted(unknown)}")
+        return self._targets_to_orders(
+            targets,
+            timestamp,
+            state,
+            tradable_symbols=set(rows),
+        ), targets
+
+    def _multi_decision_to_orders(
+        self,
+        decision: Any,
+        timestamp: pd.Timestamp,
+        state: StrategyState,
+    ) -> Tuple[List[OrderEvent], Any]:
+        if decision is None:
+            return [], None
+
+        if isinstance(decision, Mapping):
+            return self._targets_to_orders(decision, timestamp, state), dict(decision)
+
+        if isinstance(decision, OrderEvent):
+            return [decision], decision.order_type
+
+        if isinstance(decision, list):
+            if not decision:
+                return [], None
+            if all(isinstance(item, OrderEvent) for item in decision):
+                return decision, "ORDERS"
+
+        raise TypeError(
+            "Multi-asset hooks must return a dict of target positions, an "
+            "OrderEvent, a list of OrderEvent objects, or None."
+        )
+
+    def _targets_to_orders(
+        self,
+        targets: Mapping[str, Any],
+        timestamp: pd.Timestamp,
+        state: StrategyState,
+        tradable_symbols: Optional[set[str]] = None,
+    ) -> List[OrderEvent]:
+        orders: List[OrderEvent] = []
+        for symbol, raw_target in targets.items():
+            symbol = str(symbol)
+            if tradable_symbols is not None and symbol not in tradable_symbols:
+                continue
+            target = int(raw_target)
+            current = int(state.positions.get(symbol, 0))
+            delta = target - current
+            if delta == 0:
+                continue
+            orders.append(
+                OrderEvent(
+                    timestamp=timestamp,
+                    symbol=symbol,
+                    side="BUY" if delta > 0 else "SELL",
+                    quantity=abs(delta),
+                    order_type="MARKET",
+                    reason=self._target_reason(current, target),
+                )
+            )
+        return orders
 
     def _strategy_to_orders(
         self,
@@ -264,6 +592,27 @@ class EventDrivenBacktester:
                     reason=reason,
                 )
             ], target
+
+        if strategy.mode == "target_positions":
+            row = prepared_df.iloc[idx]
+            targets = strategy.target_positions({market_event.symbol: row}, state)
+            target = int(targets.get(market_event.symbol, state.current_position))
+            delta = target - state.current_position
+            if delta == 0:
+                return [], targets
+
+            side = "BUY" if delta > 0 else "SELL"
+            reason = self._target_reason(state.current_position, target)
+            return [
+                OrderEvent(
+                    timestamp=market_event.timestamp,
+                    symbol=market_event.symbol,
+                    side=side,
+                    quantity=abs(delta),
+                    order_type="MARKET",
+                    reason=reason,
+                )
+            ], targets
 
         latest_signal = strategy.generate_signals(history).iloc[-1]
         orders, signal_value = self._decision_to_orders(
@@ -414,7 +763,7 @@ class EventDrivenBacktester:
 
         return OrderEvent(
             timestamp=market_event.timestamp,
-            symbol=market_event.symbol,
+            symbol=order.symbol or market_event.symbol,
             side=order.side,
             quantity=qty,
             order_type=order_type,
