@@ -56,6 +56,27 @@ class MyStrategy(Strategy):
         return 100 if row["signal_col"] > 0 else 0
 ```
 
+### Multi-asset target mode
+
+Pass a dictionary of OHLCV frames and return target shares by symbol.
+
+```python
+class PairStrategy(Strategy):
+    @property
+    def name(self):
+        return "Pair Strategy"
+
+    def target_positions(self, rows, state):
+        # rows["AAA"] and rows["BBB"] are the latest bars.
+        # state.positions exposes current per-symbol holdings.
+        return {"AAA": 100, "BBB": -100}
+
+result = EventDrivenBacktester(config).run(
+    PairStrategy(),
+    {"AAA": aaa_df, "BBB": bbb_df},
+)
+```
+
 ## Generating a Scorecard
 
 ```python

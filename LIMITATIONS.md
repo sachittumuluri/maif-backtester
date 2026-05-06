@@ -123,7 +123,10 @@ We have 6 synthetic data generators — more than any comparable free framework.
 This is one of our unique features. If the bar and event engines agree (typically < 1pp divergence for market-order strategies), the strategy's edge doesn't depend on execution assumptions. If they diverge, the strategy is sensitive to fill timing — important to know before live trading.
 
 ### Boundaries (both engines)
-- **Single-asset**: one symbol per backtest. Portfolio-level backtesting is a future goal.
+- **Multi-asset scope**: bar and event engines support dictionary inputs
+  (`{"SPY": spy_df, "QQQ": qqq_df}`) for `target_positions()` strategies,
+  including simultaneous long/short holdings and per-symbol trade tracking.
+  Simple `generate_signals()` remains a single-symbol interface.
 - **Integer shares**: no fractional share support. Minimal impact for stocks > $10.
 - **Cash-only**: no margin or leverage. Strategies are tested with the capital available.
 - **No borrow costs**: short selling works but doesn't model borrow fees. For short-heavy strategies, real costs could be 0.5-50%+ annually depending on the stock.
@@ -166,7 +169,7 @@ This is one of our unique features. If the bar and event engines agree (typicall
 
 ### Outside current scope
 - Live/paper trading (no broker integration)
-- Multi-asset portfolio allocation (single-symbol per backtest)
+- Multi-asset signal-mode strategies (use `target_positions()` for portfolios)
 - Margin/leverage strategies (cash-only)
 - Futures and forex (no data providers for these)
 - Tick-level data (minimum resolution is 1-minute)

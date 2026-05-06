@@ -96,6 +96,7 @@ class BarExecutionModel:
         eligible = [
             o for o in self._orders
             if o.status == "OPEN"
+            and o.event.symbol == bar.symbol
             and o.active_from <= bar.timestamp
             and o.created_at < bar.timestamp
         ]
@@ -106,7 +107,8 @@ class BarExecutionModel:
             if proposal is not None:
                 proposals.append(proposal)
 
-        chosen = self._resolve_oco_groups(proposals, portfolio.position)
+        current_position = self._portfolio_position(portfolio, bar.symbol)
+        chosen = self._resolve_oco_groups(proposals, current_position)
         chosen.sort(key=self._proposal_sort_key)
 
         fills: List[Fill] = []
@@ -117,19 +119,20 @@ class BarExecutionModel:
 
             qty = int(wo.event.quantity)
             if wo.event.reduce_only:
-                if portfolio.position == 0:
+                current_position = self._portfolio_position(portfolio, bar.symbol)
+                if current_position == 0:
                     wo.status = "CANCELED"
                     self._mark_order_status(wo.order_id, "CANCELED")
                     continue
-                if portfolio.position > 0 and wo.event.side != "SELL":
+                if current_position > 0 and wo.event.side != "SELL":
                     wo.status = "CANCELED"
                     self._mark_order_status(wo.order_id, "CANCELED")
                     continue
-                if portfolio.position < 0 and wo.event.side != "BUY":
+                if current_position < 0 and wo.event.side != "BUY":
                     wo.status = "CANCELED"
                     self._mark_order_status(wo.order_id, "CANCELED")
                     continue
-                qty = min(qty, abs(int(portfolio.position)))
+                qty = min(qty, abs(int(current_position)))
                 if qty <= 0:
                     wo.status = "CANCELED"
                     self._mark_order_status(wo.order_id, "CANCELED")
@@ -275,6 +278,7 @@ class BarExecutionModel:
             slippage_per_share=float(per_share_impact),
             slippage_total=float(quantity * per_share_impact),
             reason=reason or order_type.lower(),
+            symbol=symbol,
         )
 
     def _make_bracket_children(self, order: WorkingOrder, fill: Fill) -> List[OrderEvent]:
@@ -334,3 +338,10 @@ class BarExecutionModel:
             if row["order_id"] == order_id:
                 row["status"] = status
                 break
+
+    @staticmethod
+    def _portfolio_position(portfolio, symbol: str) -> int:
+        getter = getattr(portfolio, "get_position", None)
+        if callable(getter):
+            return int(getter(symbol))
+        return int(getattr(portfolio, "position", 0))
